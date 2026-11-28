@@ -71,14 +71,18 @@ const allowed = new Set([
 ]);
 const transpiler = new Bun.Transpiler({ loader: "js" });
 for await (const file of new Bun.Glob("**/*.{js,d.ts}").scan({ cwd: `${dir}/dist` })) {
-  // Comments hold usage examples, which import the package itself.
-  const source = (await Bun.file(`${dir}/dist/${file}`).text())
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "")
-    .replace(/^#!.*\n/, "");
+  const text = (await Bun.file(`${dir}/dist/${file}`).text()).replace(/^#!.*\n/, "");
+  // Typings are read by pattern, so their comments go first: they hold usage examples, which
+  // import the package itself. JavaScript is parsed, which knows a comment from a string; cutting
+  // "comments" out of it by pattern breaks a bundled string that holds `//` or `/*`.
   const specifiers = file.endsWith(".d.ts")
-    ? [...source.matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g)].map((match) => match[1]!)
-    : transpiler.scanImports(source).map((entry) => entry.path);
+    ? [
+        ...text
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^\s*\/\/.*$/gm, "")
+          .matchAll(/(?:from\s+|import\s*\(\s*)["']([^"']+)["']/g),
+      ].map((match) => match[1]!)
+    : transpiler.scanImports(text).map((entry) => entry.path);
   for (const specifier of specifiers) {
     if (specifier.startsWith(".")) {
       if (file.endsWith(".d.ts") && !/\.(js|json)$/.test(specifier)) {
