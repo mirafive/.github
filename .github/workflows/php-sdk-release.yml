@@ -1,16 +1,75 @@
 # Releases a MIRA FIVE PHP SDK when main's CHANGELOG.md names a version that is not tagged yet:
 # add the `## x.y.z — date` section (and bump the version constant, if the package has one),
 # merge. Packagist reads the new tag; this adds the GitHub release.
+#
+# Nothing is tagged before the commit passes the repository's `composer check` again (and, with
+# `contract: true`, the check of what the SDK sends against @mirafive/protocol), so a tag never
+# names a commit that fails.
 name: php-sdk-release
 
 on:
   workflow_call:
+    inputs:
+      contract:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        name: The version to release, if any
+        run: |
+          version=$(grep -m1 -oE '^## [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)? ' CHANGELOG.md | cut -d' ' -f2)
+          [ -n "$version" ] || { echo "::error::no version section in CHANGELOG.md"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then echo "v$version is released already."; exit 0; fi
+          if grep -rqE "VERSION = '[^']+'" src; then
+            grep -rqE "VERSION = '$version'" src || { echo "::error::the VERSION constant is not $version"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    container: mirror.gcr.io/library/php:8.5-cli-alpine@sha256:d1fbbe78850d1eb9aa8f7da652ec5db61eb4c9377c8215cf5e23f3b528ed4f2b
+    timeout-minutes: 15
+    env:
+      COMPOSER_NO_INTERACTION: "1"
+    steps:
+      # Without git, checkout downloads an archive, and export-ignore would drop tests and configs.
+      - run: apk add --no-cache -q git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Composer 2.11.1
+        run: |
+          wget -q -O /usr/local/bin/composer https://getcomposer.org/download/2.11.1/composer.phar
+          echo "6f1b891e1d4927d62740276c540fb490e47689e19e102c49e8da849794882f8c  /usr/local/bin/composer" | sha256sum -c -
+          chmod +x /usr/local/bin/composer
+      - run: composer update --prefer-dist --no-progress --prefer-stable
+      - run: composer check
+      - if: inputs.contract
+        name: What the SDK sends is valid for the ingest
+        run: |
+          apk add --no-cache -q nodejs npm
+          php tests/contract/emit.php > batches.json
+          npx --yes @mirafive/protocol@^2 batches.json
+
   release:
+    needs: [plan, check]
+    if: needs.plan.outputs.version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -22,15 +81,10 @@ jobs:
       - name: Tag and GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          version=$(grep -m1 -oE '^## [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)? ' CHANGELOG.md | cut -d' ' -f2)
-          [ -n "$version" ] || { echo "::error::no version section in CHANGELOG.md"; exit 1; }
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then echo "v$version is released already."; exit 0; fi
-          if grep -rqE "VERSION = '[^']+'" src; then
-            grep -rqE "VERSION = '$version'" src || { echo "::error::the VERSION constant is not $version"; exit 1; }
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v$version" -m "v$version" && git push origin "v$version"
-          awk -v v="$version" '$0 ~ "^## "v" " {f=1; next} /^## / {if (f) exit} f' CHANGELOG.md > notes.md
-          gh release create "v$version" --verify-tag --title "v$version" --notes-file notes.md
+          git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"
+          awk -v v="$VERSION" '$0 ~ "^## "v" " {f=1; next} /^## / {if (f) exit} f' CHANGELOG.md > notes.md
+          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file notes.md
